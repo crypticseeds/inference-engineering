@@ -2,9 +2,11 @@
 
 The Week 6 quantization comparison. Qwen's own BF16, FP8 and AWQ (INT4 weight) checkpoints, each served by vLLM on its own L40S, measured for quality, memory and throughput.
 
-**FP8 matched BF16 on quality and served 9 to 21% more requests at 250 concurrent across two runs. AWQ lost a statistically significant 2 points of GSM8K accuracy and 5% in WikiText perplexity. It was the fastest variant at low load, but no faster than BF16 at 250 concurrent.** FP8 is the better default here; AWQ is a memory and single-stream-latency lever, not a throughput one.
+**FP8 matched BF16 on quality and had the highest throughput ceiling: 158 req/s against 132 for BF16 and 137 for AWQ, measured from 1 to 1,000 concurrent requests. AWQ lost a statistically significant 2 points of GSM8K accuracy and 5% in WikiText perplexity. It was the fastest variant at low load, but no faster than BF16 once the batch filled.** FP8 is the better default here; AWQ is a memory and single-stream-latency lever, not a throughput one. Above 250 concurrent, every variant hit vLLM's 256-request batch limit and the rest of the load only queued.
 
-![vLLM server metrics for the three variants during the sweep](grafana-l40s-quant-sweep.png)
+![vLLM server metrics for the three variants during the 1 to 1,000 concurrent sweep](grafana-l40s-quant-full-sweep.png)
+
+The earlier 1 to 250 sweep is in [`grafana-l40s-quant-sweep.png`](grafana-l40s-quant-sweep.png).
 
 ## Setup
 
@@ -16,7 +18,7 @@ The Week 6 quantization comparison. Qwen's own BF16, FP8 and AWQ (INT4 weight) c
 | Kernels | FP8: block FP8 W8A8 (vLLM logged no tuned config for the L40S: "Performance might be sub-optimal"). AWQ: `awq_marlin` |
 | GPU | One NVIDIA L40S (48 GB, Ada) per variant, pinned to us-east |
 | Quality client | lm-evaluation-harness 0.4.13 `local-completions` against `/v1/completions` from a Modal CPU container ([`lm_eval_modal.py`](../lm_eval_modal.py)) |
-| Throughput client | GuideLLM 0.8.1 `quant-concurrency` plan from a Modal CPU container in us-east ([`guidellm_modal.py`](../guidellm_modal.py)): 1, 10, 50, 100, 250 concurrent, 60 s each, 72 prompt / 16 output tokens |
+| Throughput client | GuideLLM 0.8.1 `quant-concurrency-full` plan from a 16-CPU Modal container in us-east ([`guidellm_modal.py`](../guidellm_modal.py)): the Week 5 H100 stages, 1, 10, 50, 100, 250, 500 and 1,000 concurrent, 60 s each, 72 prompt / 16 output tokens, after a 10 s pause once `/health` passes. Runs 2 and 3 used the `quant-concurrency` plan, which stops at 250 |
 | Server metrics | Prometheus scraping each engine every 5 s, [variants dashboard](../../observability/quant-grafana.json) |
 
 ## Quality
@@ -47,44 +49,51 @@ The KV cache stayed in BF16 in every variant, so the extra capacity comes from s
 
 ## Throughput and latency
 
-Client results from the GuideLLM run recorded in Grafana. Every stage completed with zero request errors and zero preemptions. GuideLLM's dispatch delay stayed under 15 ms, so the client delivered the requested load.
+Client results from run 4, the full 1 to 1,000 concurrent sweep recorded in Grafana. Every value is BF16 / FP8 / AWQ. Every stage completed with zero request errors and zero preemptions. GuideLLM's p95 dispatch delay stayed under 25 ms up to 500 concurrent and reached 72 to 333 ms at 1,000, small next to the 5 to 6 s TTFT there; the server's queue of over 700 requests confirms the load arrived.
 
-| Concurrent | BF16 / FP8 / AWQ req/s | TTFT p50 (ms) | TTFT p95 (ms) | TTFT p99 (ms) | Inter-token p50 (ms) |
+| Concurrent | Req/s | TTFT p50 (ms) | TTFT p95 (ms) | TTFT p99 (ms) | Inter-token p50 (ms) |
 |---:|---:|---:|---:|---:|---:|
-| 1 | 2.6 / 3.2 / 5.9 | 50 / 32 / 44 | 53 / 34 / 46 | 53 / 36 / 47 | 21.7 / 18.7 / 8.2 |
-| 10 | 22.0 / 29.3 / 46.4 | 94 / 91 / 77 | 112 / 97 / 87 | 114 / 98 / 97 | 23.4 / 16.5 / 8.9 |
-| 50 | 78.4 / 108.8 / 112.4 | 150 / 103 / 234 | 268 / 151 / 285 | 291 / 160 / 307 | 27.7 / 23.8 / 13.5 |
-| 100 | 105.4 / 128.4 / 120.7 | 328 / 316 / 445 | 454 / 490 / 585 | 483 / 516 / 603 | 40.2 / 30.4 / 25.2 |
-| 250 | 132.4 / 159.8 / 135.3 | 613 / 503 / 922 | 1,263 / 671 / 1,423 | 1,456 / 819 / 1,482 | 82.3 / 70.4 / 63.1 |
+| 1 | 2.6 / 3.1 / 6.6 | 49 / 38 / 25 | 51 / 40 / 27 | 55 / 43 / 28 | 21.7 / 18.7 / 8.2 |
+| 10 | 21.5 / 30.9 / 49.6 | 101 / 69 / 61 | 110 / 81 / 74 | 116 / 83 / 82 | 24.0 / 16.7 / 9.2 |
+| 50 | 78.5 / 102.2 / 112.2 | 137 / 148 / 212 | 193 / 271 / 278 | 203 / 306 / 307 | 32.5 / 20.4 / 14.8 |
+| 100 | 102.3 / 120.4 / 119.5 | 339 / 412 / 442 | 483 / 515 / 589 | 529 / 545 / 609 | 41.1 / 28.2 / 26.7 |
+| 250 | 131.9 / 137.3 / 137.0 | 621 / 904 / 499 | 796 / 1,292 / 791 | 807 / 1,366 / 1,173 | 85.0 / 61.0 / 86.3 |
+| 500 | 131.7 / 157.8 / 137.0 | 2,225 / 1,862 / 2,142 | 2,389 / 2,005 / 2,319 | 2,417 / 2,047 / 2,349 | 106.7 / 88.6 / 101.9 |
+| 1,000 | 131.2 / 157.8 / 136.6 | 5,987 / 4,994 / 5,723 | 6,331 / 5,370 / 6,092 | 6,476 / 8,518 / 6,300 | 108.1 / 89.3 / 103.2 |
 
-Server-side means from vLLM's own histograms over each stage. They contain no network time.
+Server-side values from vLLM's own metrics over each stage. They contain no network time.
 
-| Concurrent | Server TTFT mean (ms) | Queue time mean (ms) | Inter-token mean (ms) | Peak queued | KV cache peak |
-|---:|---:|---:|---:|---:|---:|
-| 1 | 34 / 24 / 19 | 0 / 0 / 0 | 21.7 / 18.7 / 8.2 | 0 / 0 / 0 | 0.1 / 0.0 / 0.0% |
-| 10 | 79 / 77 / 48 | 0 / 0 / 0 | 23.7 / 16.7 / 9.3 | 0 / 0 / 0 | 0.6 / 0.4 / 0.4% |
-| 50 | 148 / 90 / 165 | 0 / 0 / 1 | 30.7 / 23.3 / 15.7 | 0 / 0 / 8 | 2.4 / 2.0 / 1.8% |
-| 100 | 275 / 271 / 361 | 8 / 24 / 39 | 41.8 / 31.4 / 26.9 | 25 / 16 / 15 | 5.0 / 4.0 / 2.4% |
-| 250 | 570 / 402 / 805 | 133 / 75 / 284 | 83.1 / 74.5 / 61.9 | 84 / 26 / 127 | 13.1 / 9.6 / 8.9% |
+| Concurrent | Server TTFT mean (ms) | Queue time mean (ms) | Inter-token mean (ms) | Peak running | Peak queued | KV cache peak |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 33 / 26 / 18 | 0 / 0 / 0 | 21.7 / 18.7 / 8.2 | 1 / 1 / 1 | 0 / 0 / 0 | 0.1 / 0.0 / 0.0% |
+| 10 | 83 / 57 / 50 | 0 / 0 / 0 | 24.0 / 16.7 / 9.4 | 10 / 10 / 10 | 0 / 0 / 0 | 0.6 / 0.4 / 0.3% |
+| 50 | 120 / 139 / 165 | 0 / 1 / 1 | 32.4 / 21.9 / 17.1 | 48 / 50 / 50 | 0 / 2 / 0 | 2.6 / 1.9 / 1.7% |
+| 100 | 290 / 332 / 360 | 16 / 36 / 37 | 42.3 / 29.0 / 28.6 | 100 / 100 / 100 | 12 / 48 / 18 | 5.4 / 4.4 / 3.7% |
+| 250 | 495 / 787 / 427 | 93 / 252 / 63 | 90.7 / 57.5 / 88.0 | 250 / 250 / 248 | 25 / 124 / 136 | 12.6 / 9.9 / 8.9% |
+| 500 | 2,055 / 1,709 / 1,988 | 1,641 / 1,376 / 1,590 | 108.3 / 91.6 / 105.1 | 256 / 256 / 251 | 244 / 241 / 243 | 13.2 / 10.2 / 9.2% |
+| 1,000 | 5,719 / 4,761 / 5,463 | 5,309 / 4,373 / 5,022 | 109.9 / 91.9 / 105.1 | 256 / 256 / 256 | 736 / 738 / 717 | 13.3 / 10.2 / 9.0% |
 
 ### What the numbers show
 
-1. **At low load, fewer weight bytes means faster tokens.** Decode at one request is memory-bandwidth-bound. Reading 16.4 GB (15.3 GiB) of BF16 weights at the L40S's 864 GB/s takes at least 19 ms per token; BF16 measured 21.7 ms. AWQ reads 6.1 GB (5.7 GiB), a 7 ms floor, and measured 8.2 ms, 2.6 times faster than BF16, so it served 2.3 times the requests at concurrency 1.
+1. **At low load, fewer weight bytes means faster tokens.** Decode at one request is memory-bandwidth-bound. Reading 16.4 GB (15.3 GiB) of BF16 weights at the L40S's 864 GB/s takes at least 19 ms per token; BF16 measured 21.7 ms. AWQ reads 6.1 GB (5.7 GiB), a 7 ms floor, and measured 8.2 ms, 2.6 times faster than BF16, so it served 2.3 to 2.5 times the requests at concurrency 1.
 2. **FP8 decode is slower than its bytes suggest.** At 9.4 GB (8.8 GiB), FP8's floor is about 11 ms per token, but it measured 18.7 ms. vLLM had no tuned block-FP8 kernel configuration for the L40S and warned that performance might be sub-optimal. Its throughput is likely understated.
-3. **At high load, FP8 wins and AWQ's advantage disappears.** With 250 requests in the batch, the matrix multiplies become compute-bound. FP8 does them on FP8 tensor cores; AWQ dequantizes 4-bit weights to 16-bit and computes in 16-bit, so it ends up near BF16 (135 vs 132 req/s) while FP8 reaches 160 req/s. AWQ also queued the most at 250 concurrent (284 ms mean queue time, 127 peak queued).
-4. **Memory was not the limit for this workload.** KV cache peaked at 13% even for BF16, because each request holds only 88 tokens. AWQ's 41% larger KV cache would matter for long contexts or larger batches, which this sweep does not test.
+3. **At high load, FP8 wins and AWQ's advantage disappears.** With about 250 requests in the batch, the matrix multiplies become compute-bound. FP8 does them on FP8 tensor cores; AWQ dequantizes 4-bit weights to 16-bit and computes in 16-bit, so its ceiling ends up near BF16's (137 vs 132 req/s) while FP8 reaches 158 req/s.
+4. **Past 250 concurrent, the batch limit decides, not the GPU.** vLLM runs at most 256 requests at once in this configuration. At 500 and 1,000 concurrent, every variant held 256 running, queued the rest (over 700 at 1,000), and served no more requests per second than at its ceiling. Queue time made up about 90% of the time to first token: at 1,000 concurrent, BF16 averaged 5.3 s queued of 5.7 s. The only thing added load bought was latency.
+5. **Memory was not the limit for this workload.** KV cache peaked at 13% even for BF16 with 256 requests running, because each request holds only 88 tokens. The extra KV cache capacity of FP8 (+28%) and AWQ (+41%) would only pay off with a higher batch limit or longer contexts, which this sweep does not test.
 
 ### Run-to-run spread
 
-The sweep ran three times. The first run had the GPUs unpinned; its BF16 GPU landed outside us-east and added about 220 ms to every client TTFT, so its throughput is excluded. The launcher now pins the GPU region (`compute_region="us-east"`). Modal does not allow pinning the cloud provider, so the two pinned runs used different clouds in us-east (BF16 on OCI then AWS; FP8 and AWQ on AWS; FP8's cloud in the third run was not logged).
+The sweep ran four times. The first run had the GPUs unpinned; its BF16 GPU landed outside us-east and added about 220 ms to every client TTFT, so its throughput is excluded. The launcher now pins the GPU region (`compute_region="us-east"`). Modal does not allow pinning the cloud provider, so the pinned runs used different clouds in us-east (BF16 on OCI then AWS; FP8 and AWQ on AWS; AWQ on OCI in run 4; the other clouds in runs 3 and 4 were not recorded). Runs 2 and 3 stopped at 250 concurrent; run 4 is the full sweep above.
 
-| Concurrent | BF16 req/s, run 2 / 3 | FP8 req/s, run 2 / 3 | AWQ req/s, run 2 / 3 |
+| Concurrent | BF16 req/s, run 2 / 3 / 4 | FP8 req/s, run 2 / 3 / 4 | AWQ req/s, run 2 / 3 / 4 |
 |---:|---:|---:|---:|
-| 1 | 2.7 / 2.6 | 3.1 / 3.2 | 6.6 / 5.9 |
-| 50 | 76.9 / 78.4 | 96.9 / 108.8 | 105.4 / 112.4 |
-| 250 | 129.3 / 132.4 | 141.0 / 159.8 | 134.7 / 135.3 |
+| 1 | 2.7 / 2.6 / 2.6 | 3.1 / 3.2 / 3.1 | 6.6 / 5.9 / 6.6 |
+| 50 | 76.9 / 78.4 / 78.5 | 96.9 / 108.8 / 102.2 | 105.4 / 112.4 / 112.2 |
+| 250 | 129.3 / 132.4 / 131.9 | 141.0 / 159.8 / 137.3 | 134.7 / 135.3 / 137.0 |
+| 500 | - / - / 131.7 | - / - / 157.8 | - / - / 137.0 |
+| 1,000 | - / - / 131.2 | - / - / 157.8 | - / - / 136.6 |
 
-Differences under about 10% between variants are within run-to-run variation. FP8's lead at 250 concurrent (9 to 21% over BF16 across the two runs) and AWQ's lead at concurrency 1 (2.3 to 2.4 times BF16) hold in both.
+Differences under about 10% between variants are within run-to-run variation. AWQ's lead at concurrency 1 (2.3 to 2.5 times BF16) holds in all three pinned runs. FP8's lead at exactly 250 concurrent does not: 9% and 21% over BF16 in runs 2 and 3, but 4% in run 4. FP8's higher ceiling does hold: in run 4 it reached 158 req/s at 500 and 1,000 concurrent against 132 for BF16, 20% more, so 250 sits just below where FP8 saturates.
 
 ## Issues hit and how they were resolved
 
@@ -102,21 +111,25 @@ Differences under about 10% between variants are within run-to-run variation. FP
 | 10 | Server request rate read 0 from Prometheus | `vllm:request_success_total` has one series per finish reason; the query read only the first | `sum(increase(...))` | Sum labelled counters before reading them |
 | 11 | vLLM warned the FP8 kernels might be sub-optimal | No tuned block-FP8 configuration for the L40S in vLLM 0.21 | Recorded as a caveat; FP8 decode (18.7 ms per token) sits well above its 11 ms bandwidth floor | Read the startup log for kernel warnings before trusting a throughput comparison |
 | 12 | Raw reports were 325 MB and contained the endpoint hostnames | GuideLLM records every request; lm-eval records the base URL | Replaced hostnames with `MODAL_HOST`, gzipped files over 1 MB (123 MB total), moved the smoke-test outputs out of the repo | |
+| 13 | Runs 2 and 3 stopped at 250 concurrent, while the roadmap asks for the same sweep as Week 5, which went to 1,000 | The sweep was shortened during planning to save GPU time, and the change from the roadmap was not stated clearly when it was agreed | Added the `quant-concurrency-full` plan with the Week 5 stages and 16-CPU client, plus a 10 s pause after `/health` so a cold GPU settles before warm-up, and reran all three variants (run 4) | Compare a plan against the curriculum's exact wording before agreeing to it, and name every deviation. The extra stages changed a conclusion: FP8's ceiling shows at 500, not at 250 |
+| 14 | The first download of run 4 left 24 report files under 1 KB | `modal volume get` in the sandbox hit the network proxy partway through and left empty files behind | Re-ran it outside the sandbox with `--force`, then checked file sizes before using them | Check the size of downloaded files, not only the exit code |
 
 ## Caveats
 
-- One L40S per variant, one container each, three throughput runs and one quality run per variant.
+- One L40S per variant, one container each, four throughput runs (only run 4 above 250 concurrent) and one quality run per variant.
+- At 1,000 concurrent, the client dispatched requests late (p95 72 to 333 ms). That is small next to the 5 to 6 s TTFT there, but treat the 1,000 row as close to the client's limit.
+- The 256-request batch limit caps every variant above 250 concurrent. A higher `--max-num-seqs` would test whether FP8 and AWQ's extra KV cache capacity turns into throughput.
 - The FP8 kernels ran with vLLM's default block-FP8 configuration for this GPU. A tuned configuration could change the FP8 throughput numbers.
 - The throughput workload is short (72 prompt, 16 output tokens). It does not test long-context memory pressure, where AWQ and FP8's larger KV caches would matter.
 - GSM8K and WikiText are proxies. They show whether quantization changed the model's behavior, not whether it matters for a particular application.
 - lm-eval sent raw completions, not chat-formatted prompts, so thinking mode did not engage. The scores are not comparable to Qwen's published chat-mode results.
-- Total GPU time across the three runs was about 2.5 L40S-hours.
+- Total GPU time across the four runs was about 3.4 L40S-hours, of which run 4 used about 0.9.
 
 ## Reproduce
 
 ```bash
 GPU_PROFILE=L40S MODEL_VARIANT=fp8 modal serve deploy/modal/vllm_qwen3_8b.py      # one terminal per variant
-modal run benchmarks/guidellm_modal.py --plan quant-concurrency --target https://<host> --stem <stem>/fp8/guidellm
+modal run benchmarks/guidellm_modal.py --plan quant-concurrency-full --target https://<host> --stem <stem>/fp8/guidellm
 modal run benchmarks/lm_eval_modal.py --target https://<host> --stem <stem>/fp8/lm-eval
 ```
 
@@ -124,4 +137,4 @@ For the dashboard, start the stack with `PROMETHEUS_CONFIG="$(./render-prometheu
 
 ## Raw data
 
-[`raw/`](raw/) holds, per variant, the GuideLLM reports for each run (`guidellm/` unpinned, `guidellm-pinned/` run 2, `guidellm-grafana/` run 3), the lm-eval results and per-sample logs (`lm-eval/`), and [`prometheus-stage-metrics.json`](raw/prometheus-stage-metrics.json) with the server-side numbers above. Large files are gzip-compressed. Endpoint hostnames are replaced by `MODAL_HOST`.
+[`raw/`](raw/) holds, per variant, the GuideLLM reports for each run (`guidellm/` unpinned, `guidellm-pinned/` run 2, `guidellm-grafana/` run 3, `guidellm-full/` run 4), the lm-eval results and per-sample logs (`lm-eval/`), and the server-side numbers per stage: [`prometheus-stage-metrics-full.json`](raw/prometheus-stage-metrics-full.json) for run 4 (the tables above) and [`prometheus-stage-metrics.json`](raw/prometheus-stage-metrics.json) for run 3. Large files are gzip-compressed. Endpoint hostnames are replaced by `MODAL_HOST`.
