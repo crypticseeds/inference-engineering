@@ -8,6 +8,11 @@ selects the checkpoint (default bf16); every variant is served as qwen3-8b.
     GPU_PROFILE=H100 modal serve deploy/modal/vllm_qwen3_8b.py   # H100 profile
     GPU_PROFILE=L40S MODEL_VARIANT=awq modal serve deploy/modal/vllm_qwen3_8b.py
 
+SPECULATIVE_TOKENS=k (k > 0) adds the EAGLE-3 speculator with k draft tokens.
+CHAT_BENCH=1 turns Qwen3 thinking off and prefix caching off (Week 7 MT-Bench run).
+
+    GPU_PROFILE=L40S CHAT_BENCH=1 SPECULATIVE_TOKENS=3 modal serve deploy/modal/vllm_qwen3_8b.py
+
 The endpoint is unauthenticated. Never `modal deploy` this file.
 """
 
@@ -51,6 +56,18 @@ if GPU_PROFILE not in PROFILES:
     raise ValueError(f"GPU_PROFILE must be one of {sorted(PROFILES)}, got {GPU_PROFILE!r}")
 PROFILE = PROFILES[GPU_PROFILE]
 
+# EAGLE-3 speculator trained for Qwen/Qwen3-8B (Red Hat AI, Speculators library).
+SPECULATOR, SPECULATOR_REVISION = (
+    "RedHatAI/Qwen3-8B-speculator.eagle3",
+    "08610ffa01dd9f16731fe8f627b85905b6aa51c4",
+)
+SPECULATIVE_TOKENS = int(os.environ.get("SPECULATIVE_TOKENS", "0"))
+if SPECULATIVE_TOKENS and MODEL_VARIANT != "bf16":
+    raise ValueError("The EAGLE-3 speculator was trained for the BF16 checkpoint only")
+# MT-Bench prompts repeat during long stages, so prefix caching is off; the
+# speculator was trained with thinking off, so the chat template disables it.
+CHAT_BENCH = os.environ.get("CHAT_BENCH", "0") == "1"
+
 image = (
     modal.Image.from_registry("nvidia/cuda:12.9.0-devel-ubuntu22.04", add_python="3.12")
     .entrypoint([])
@@ -59,6 +76,8 @@ image = (
         {
             "GPU_PROFILE": GPU_PROFILE,
             "MODEL_VARIANT": MODEL_VARIANT,
+            "SPECULATIVE_TOKENS": str(SPECULATIVE_TOKENS),
+            "CHAT_BENCH": "1" if CHAT_BENCH else "0",
             "HF_XET_HIGH_PERFORMANCE": "1",
             "VLLM_LOG_STATS_INTERVAL": "1",
         }
@@ -72,15 +91,17 @@ volumes = {
         "inference-engineering-vllm-cache", create_if_missing=True
     ),
 }
-# One app per variant, so the variants can be served side by side.
+# One app per variant and speculator setting, so they can be served side by side.
 app = modal.App(
-    "inference-engineering-qwen3-8b" + ("" if MODEL_VARIANT == "bf16" else f"-{MODEL_VARIANT}")
+    "inference-engineering-qwen3-8b"
+    + ("" if MODEL_VARIANT == "bf16" else f"-{MODEL_VARIANT}")
+    + (f"-eagle3-k{SPECULATIVE_TOKENS}" if SPECULATIVE_TOKENS else "")
 )
 
 
 def start_server(host: str) -> subprocess.Popen:
-    # Prefix caching is on in both engines, and both report cached prompt
-    # tokens in the response usage (prompt_tokens_details.cached_tokens).
+    # Prefix caching is on (except with CHAT_BENCH), and cached prompt tokens
+    # are reported in the response usage (prompt_tokens_details.cached_tokens).
     command = [
         "vllm", "serve", MODEL_NAME,
         "--revision", MODEL_REVISION,
@@ -91,9 +112,18 @@ def start_server(host: str) -> subprocess.Popen:
         "--max-model-len", str(CONTEXT_LENGTH),
         "--max-num-seqs", str(PROFILE["max_running_requests"]),
         "--gpu-memory-utilization", "0.90",
-        "--enable-prefix-caching",
+        "--no-enable-prefix-caching" if CHAT_BENCH else "--enable-prefix-caching",
         "--enable-prompt-tokens-details",
     ]
+    if CHAT_BENCH:
+        command += ["--default-chat-template-kwargs", json.dumps({"enable_thinking": False})]
+    if SPECULATIVE_TOKENS:
+        command += ["--speculative-config", json.dumps({
+            "method": "eagle3",
+            "model": SPECULATOR,
+            "revision": SPECULATOR_REVISION,
+            "num_speculative_tokens": SPECULATIVE_TOKENS,
+        })]
     if not PROFILE["cuda_graphs"]:
         command.append("--enforce-eager")
     print("Starting:", " ".join(command), flush=True)
