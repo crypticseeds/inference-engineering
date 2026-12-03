@@ -21,6 +21,7 @@ services:
       - ./grafana.json:/var/lib/grafana/dashboards/vllm.json:ro
       - ./engines-grafana.json:/var/lib/grafana/dashboards/engines.json:ro
       - ./quant-grafana.json:/var/lib/grafana/dashboards/quant.json:ro
+      - ./specdec-grafana.json:/var/lib/grafana/dashboards/specdec.json:ro
 
 volumes:
   prometheus-data:
