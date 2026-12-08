@@ -152,7 +152,8 @@ def stop_server(server: subprocess.Popen) -> None:
     unauthenticated=True,
     # Keep the GPU in the benchmark clients' region. Modal does not allow
     # pinning the cloud here, so the startup log records which one it chose.
-    compute_region="us-east",
+    # A narrow region bills 1.75x the base price, a broad one such as "us" 1.15x.
+    compute_region=os.environ.get("COMPUTE_REGION", "us-east"),
 )
 class Server:
     @modal.enter()
