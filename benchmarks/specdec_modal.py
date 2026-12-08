@@ -1,6 +1,9 @@
 """Week 7 speculative decoding benchmark: MT-Bench at fixed request rates, from a Modal CPU container.
 
-    modal run benchmarks/specdec_modal.py --plan smoke --target https://<host> --stem <stem>/<variant>
+    modal run benchmarks/specdec_modal.py::prefetch   # once, on CPU, before any GPU starts
+    modal run benchmarks/specdec_modal.py::main --plan smoke --target https://<host> --stem <stem>/<variant>
+
+benchmarks/run_specdec_sweep.sh runs the whole comparison with a GPU time cap.
 
 vLLM 0.21.0 `vllm bench serve` sends MT-Bench first-turn questions to
 /v1/chat/completions. The server applies the Qwen3 chat template with thinking
@@ -32,6 +35,9 @@ import modal
 MODEL_NAME = "Qwen/Qwen3-8B"
 MODEL_REVISION = "b968826d9c46dd6066d109eabc6255188de91218"
 SERVED_MODEL_NAME = "qwen3-8b"
+# Must match the speculator pinned in deploy/modal/vllm_qwen3_8b.py.
+SPECULATOR = "RedHatAI/Qwen3-8B-speculator.eagle3"
+SPECULATOR_REVISION = "08610ffa01dd9f16731fe8f627b85905b6aa51c4"
 RESULTS_DIR = "/results"
 READY_TIMEOUT_SECONDS = 15 * 60
 SETTLE_SECONDS = 10
@@ -71,10 +77,21 @@ hf_cache = modal.Volume.from_name("inference-engineering-huggingface-cache", cre
 app = modal.App("inference-engineering-specdec-bench")
 
 
-# Same region as the GPU endpoints.
+# CPU only: fills the shared cache Volume so no GPU is billed during downloads.
+@app.function(image=image, timeout=30 * 60, volumes={"/root/.cache/huggingface": hf_cache})
+def prefetch():
+    from huggingface_hub import snapshot_download
+
+    for repo, revision in ((MODEL_NAME, MODEL_REVISION), (SPECULATOR, SPECULATOR_REVISION)):
+        print(snapshot_download(repo, revision=revision), flush=True)
+    print(snapshot_download(DATASET, repo_type="dataset", revision=DATASET_REVISION), flush=True)
+    hf_cache.commit()
+
+
+# Same broad region as the GPU endpoints (launcher COMPUTE_REGION=us).
 @app.function(
     image=image,
-    region="us-east",
+    region="us",
     cpu=4,
     memory=8192,
     timeout=60 * 60,
